@@ -1,0 +1,62 @@
+# /etc/daily-backup.list — folders or files to back up, one absolute path per line.
+# '#' starts a comment. Globs (*) are allowed. Missing paths are skipped and logged.
+# Goal: everything needed to rebuild your setup after a reinstall, while staying
+# small (configs and scripts; big personal data belongs in a different backup).
+# Replace "alice" with your user name.
+#
+# NEVER list /etc/daily-backup.key or /etc/daily-backup.pass: the passphrase
+# can't live inside the archive it unlocks. Keep them in a password manager.
+
+# --- Package lists (written by daily-backup on every run) ---
+/var/lib/daily-backup/packages-explicit.txt
+/var/lib/daily-backup/packages-foreign.txt
+/var/lib/daily-backup/packages-mine.txt
+
+# --- Your scripts, shell and desktop settings ---
+/home/alice/.local/bin
+/home/alice/.config/systemd/user
+/home/alice/.config/autostart
+/home/alice/.config/dconf
+/home/alice/.bashrc
+/home/alice/.bash_profile
+
+# --- System scripts and services ---
+/usr/local/bin
+/usr/local/sbin
+/etc/systemd/system
+
+# --- Core system config (reference when reinstalling) ---
+/etc/fstab
+/etc/pacman.conf
+/etc/pacman.d/hooks
+/etc/mkinitcpio.conf
+/etc/mkinitcpio.d
+/boot/loader/loader.conf
+/boot/loader/entries
+/etc/default/grub
+/etc/hostname
+/etc/locale.conf
+/etc/vconsole.conf
+/etc/sudoers.d
+/etc/modprobe.d
+/etc/sysctl.d
+/etc/udev/rules.d
+/etc/NetworkManager/dispatcher.d
+/etc/NetworkManager/conf.d
+
+# --- Security tools, if you use them ---
+#/etc/clamav
+#/etc/fangfrisch
+#/etc/audit
+#/usr/local/maldetect/conf.maldet
+#/usr/local/maldetect/ignore_*
+#/usr/local/maldetect/monitor_paths
+#/usr/local/maldetect/sigs/custom.*
+# Mail setup: /etc/msmtprc holds your mail password. It's only safe here with
+# ENCRYPT="yes"; otherwise leave it out.
+#/etc/msmtprc
+
+# --- This backup's own settings ---
+/etc/daily-backup.conf
+/etc/daily-backup.list
+/etc/daily-backup.restore.md

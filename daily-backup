@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# daily-backup — archive -> (encrypt) -> upload to Pixeldrain -> delete previous upload
+# Skips the upload when nothing changed since the last successful one
+# (compares a SHA-256 of the archive before encryption).
+#   daily-backup          normal run
+#   daily-backup --force  upload even if nothing changed
+# License: GPL-3.0-or-later. https://github.com/onlybacon/daily-backup
+# Settings: /etc/daily-backup.conf   What to back up: /etc/daily-backup.list
+# Secrets (never inside the archive): /etc/daily-backup.key (Pixeldrain API key),
+#                                     /etc/daily-backup.pass (encryption passphrase)
+set -uo pipefail
+FORCE=0; [ "${1:-}" = "--force" ] && FORCE=1
+. /etc/daily-backup.conf
+NAME="${NAME:-$(cat /etc/hostname 2>/dev/null || hostname)-backup}"
+STATE=/var/lib/daily-backup
+WORK=/var/lib/daily-backup/work   # exclude from real-time malware scanners
+API=https://pixeldrain.com/api/file
+mkdir -p "$STATE" "$WORK"; chmod 700 "$STATE" "$WORK"
+log() { echo "daily-backup: $*"; }
+fail() { log "FAILED: $*"; rm -f "$WORK"/*; exit 1; }
+
+KEY="$(cat /etc/daily-backup.key 2>/dev/null)" || true
+[ -n "$KEY" ] || fail "no API key in /etc/daily-backup.key"
+
+# package lists, so a reinstall can restore every package in one go:
+#   pacman -S --needed - < packages-explicit.txt
+pacman -Qqen > "$STATE/packages-explicit.txt" 2>/dev/null || true   # from the official repos
+pacman -Qqem > "$STATE/packages-foreign.txt"  2>/dev/null || true   # AUR / manually built
+# only the packages YOU installed: explicit packages minus those installed on
+# the day Arch itself was installed (first day in pacman.log)
+first_day=$(grep -m1 -oP '^\[\K[0-9]{4}-[0-9]{2}-[0-9]{2}' /var/log/pacman.log 2>/dev/null)
+if [ -n "$first_day" ]; then
+  LC_ALL=C comm -23 <(pacman -Qqe | LC_ALL=C sort) \
+    <(grep "^\[$first_day" /var/log/pacman.log | grep -oP '\[ALPM\] installed \K\S+' | LC_ALL=C sort -u) \
+    > "$STATE/packages-mine.txt"
+fi
+
+# collect paths (stored relative to / inside the archive); lines may use globs (*)
+paths=()
+while IFS= read -r line; do
+  line="${line%%#*}"; line="$(echo "$line" | xargs)"
+  [ -z "$line" ] && continue
+  if [[ $line == *[\*\?\[]* ]]; then
+    found=0
+    while IFS= read -r m; do [ -e "$m" ] && { paths+=("${m#/}"); found=1; }; done < <(compgen -G "$line")
+    (( found )) || log "no match, skipped: $line"
+  elif [ -e "$line" ]; then paths+=("${line#/}"); else log "missing, skipped: $line"; fi
+done < /etc/daily-backup.list
+(( ${#paths[@]} )) || fail "nothing to back up (check /etc/daily-backup.list)"
+
+# enough free space for the archive?
+need=$(cd / && du -scb "${paths[@]}" 2>/dev/null | tail -1 | cut -f1)
+free=$(df --output=avail -B1 "$WORK" | tail -1)
+(( free > need )) || fail "not enough space in $WORK (need up to $((need/1048576)) MB)"
+
+stamp=$(date +%F)
+file="$WORK/$NAME-$stamp.tar.zst"
+ex=(); for e in ${EXCLUDES:-}; do ex+=(--exclude="$e"); done
+
+log "archiving ${#paths[@]} paths"
+tar -C / "${ex[@]}" --warning=no-file-changed -cf - "${paths[@]}" \
+  | zstd -q -T0 -"${ZSTD_LEVEL:-10}" -o "$file"
+[ "${PIPESTATUS[0]}" -le 1 ] && [ -s "$file" ] || fail "tar/zstd error"
+
+# skip everything below if the archive is identical to the last uploaded one
+hash=$(sha256sum "$file" | cut -d' ' -f1)
+if (( FORCE == 0 )) && [ -s "$STATE/last-id" ] && [ "$hash" = "$(cat "$STATE/last-hash" 2>/dev/null)" ]; then
+  log "nothing changed since the last upload ($(cut -d' ' -f1-2 "$STATE/last-backup.txt" 2>/dev/null)); skipping upload"
+  rm -f "$WORK"/*
+  exit 0
+fi
+
+if [ "${ENCRYPT:-yes}" = yes ]; then
+  [ -s /etc/daily-backup.pass ] || fail "ENCRYPT=yes but /etc/daily-backup.pass is missing"
+  gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-file /etc/daily-backup.pass \
+      --symmetric --cipher-algo AES256 --compress-algo none -o "$file.gpg" "$file" || fail "gpg error"
+  rm -f "$file"; file="$file.gpg"
+fi
+size=$(du -h "$file" | cut -f1)
+name=$(basename "$file")
+
+log "uploading $name ($size)"
+resp=$(curl -sS --fail-with-body --retry 3 --retry-delay 30 -u ":$KEY" -T "$file" "$API/$name") \
+  || fail "upload error: $resp"
+id=$(printf '%s' "$resp" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "upload gave no file id: $resp"
+log "uploaded: https://pixeldrain.com/u/$id"
+
+# keep the newest ${KEEP_VERSIONS:-10} uploads on Pixeldrain; delete older ones
+HIST="$STATE/uploads.txt"
+# first run with history: seed it with the upload made before this feature existed
+if [ ! -s "$HIST" ] && [ -s "$STATE/last-backup.txt" ]; then
+  old=$(cat "$STATE/last-id" 2>/dev/null || true)
+  if [ -n "$old" ] && [ "$old" != "$id" ]; then
+    awk -v id="$old" '{print id"  "$1" "$2"  "$3"  "$4}' "$STATE/last-backup.txt" > "$HIST"
+  fi
+fi
+printf '%s  %s  %s  %s\n' "$id" "$(date '+%F %T')" "$name" "$size" >> "$HIST"
+keep=${KEEP_VERSIONS:-10}
+while [ "$(wc -l < "$HIST")" -gt "$keep" ]; do
+  oldest=$(head -n1 "$HIST" | cut -d' ' -f1)
+  code=$(curl -sS -o /dev/null -w '%{http_code}' -u ":$KEY" -X DELETE "$API/$oldest")
+  if [ "$code" = 200 ] || [ "$code" = 404 ]; then
+    log "deleted old upload $oldest (keeping newest $keep)"
+  else
+    log "warning: could not delete old upload $oldest (HTTP $code) — remove it on pixeldrain.com"
+  fi
+  sed -i '1d' "$HIST"
+done
+log "$(wc -l < "$HIST") version(s) kept on Pixeldrain (list: $HIST)"
+echo "$id" > "$STATE/last-id"
+echo "$hash" > "$STATE/last-hash"
+printf '%s  %s  %s  https://pixeldrain.com/u/%s\n' "$(date '+%F %T')" "$name" "$size" "$id" > "$STATE/last-backup.txt"
+
+if [ -n "${KEEP_LOCAL:-}" ]; then
+  mkdir -p "$KEEP_LOCAL"; rm -f "$KEEP_LOCAL/$NAME"-*; mv "$file" "$KEEP_LOCAL/"
+fi
+rm -f "$WORK"/*
+log "done"
